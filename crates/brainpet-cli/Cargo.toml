@@ -1,0 +1,16 @@
+[package]
+name = "brainpet-cli"
+description = "BrainPet command-line interface (pet.exe)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+brainpet-core = { version = "0.1.0", path = "../brainpet-core" }
+chrono = "0.4.45"
+clap = { version = "4.6.10", features = ["derive"] }
