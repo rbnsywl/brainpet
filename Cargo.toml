@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/brainpet-core", "crates/brainpet-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Keep binaries small (PRD target: < 15 MB) and startup fast.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
