@@ -1,7 +1,9 @@
 //! High-level API shared by the CLI and the widget.
 
 use chrono::{DateTime, Duration};
-use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
+use rusqlite::{
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, types::Type,
+};
 
 use crate::{
     config::Config,
@@ -111,7 +113,7 @@ impl BrainPet {
     /// Apply decay, award finished focus sessions, and return the pet's status.
     pub fn status(&mut self) -> Result<Status> {
         let now = now();
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let (pet, finished_focus) = tick(&tx, now)?;
         let active_focus = active_focus(&tx)?;
         let pending_todos: u32 =
@@ -146,7 +148,7 @@ impl BrainPet {
         let tag = normalize_tag(tag);
         let now = now();
 
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let (mut pet, _) = tick(&tx, now)?;
         tx.execute(
             "INSERT INTO notes (content, tag, created_at) VALUES (?1, ?2, ?3)",
@@ -173,7 +175,7 @@ impl BrainPet {
             return Err(Error::Invalid("todo title cannot be empty".into()));
         }
         let now = now();
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let (mut pet, _) = tick(&tx, now)?;
         tx.execute(
             "INSERT INTO todos (title, created_at) VALUES (?1, ?2)",
@@ -210,7 +212,7 @@ impl BrainPet {
 
     pub fn complete_todo(&mut self, id: i64) -> Result<(Todo, Reaction)> {
         let now = now();
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let mut todo = tx
             .query_row(
                 "SELECT id, title, is_done, created_at, completed_at FROM todos WHERE id = ?1",
@@ -279,7 +281,7 @@ impl BrainPet {
             )));
         }
         let now = now();
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let (mut pet, _) = tick(&tx, now)?;
         if let Some(active) = active_focus(&tx)? {
             let left = active.remaining(now).num_minutes() + 1;
@@ -306,7 +308,7 @@ impl BrainPet {
     /// Cancel the running focus session (no XP). Returns it, if there was one.
     pub fn stop_focus(&mut self) -> Result<Option<FocusSession>> {
         let now = now();
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         tick(&tx, now)?;
         let active = active_focus(&tx)?;
         if let Some(session) = &active {
@@ -318,6 +320,16 @@ impl BrainPet {
         tx.commit()?;
         Ok(active)
     }
+}
+
+/// Start a transaction that takes the write lock up front.
+///
+/// Every transaction here reads the pet before writing it. With SQLite's
+/// default (deferred) mode, that read-to-write upgrade fails immediately with
+/// "database is locked" if another process wrote in between, and
+/// `busy_timeout` does not apply. IMMEDIATE waits for its turn instead.
+fn begin_write(conn: &mut Connection) -> Result<Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 
 /// Bring the stored pet up to date: apply decay and reward focus sessions
@@ -569,6 +581,34 @@ mod tests {
         assert_eq!(mode, "wal");
         assert_eq!(bp.search("persist", 5).unwrap().len(), 1);
         assert!(bp.paths().config().exists());
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_lose_notes() {
+        const WRITERS: usize = 8;
+        const NOTES_EACH: usize = 10;
+
+        let home = TempHome::new("concurrent");
+        // One connection per thread, like the CLI and widget running at once.
+        let connections: Vec<_> = (0..WRITERS).map(|_| home.open()).collect();
+        let barrier = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for mut bp in connections {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..NOTES_EACH {
+                        bp.add_note("parallel", None).unwrap();
+                    }
+                });
+            }
+        });
+
+        let total = WRITERS * NOTES_EACH;
+        let mut bp = home.open();
+        assert_eq!(bp.search("parallel", 1000).unwrap().len(), total);
+        // No reward was lost to a stale read of the pet, either.
+        assert_eq!(bp.status().unwrap().pet.xp as usize, total * 10);
     }
 
     #[test]
